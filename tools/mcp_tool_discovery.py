@@ -8,9 +8,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from tools.mcp_tool_common import _core, _parse_boolish, mcp_server_enabled
 from tools import mcp_tool_config as _config
 from tools import mcp_tool_errors as _errors
@@ -603,6 +603,84 @@ def discover_mcp_tools(allowed_mcp_names: Optional[List[str]] = None) -> List[st
             cookie.release()
 
 
+def _server_is_wedged(server: Any) -> bool:
+    """True when a cached server's background run task has already exited (can never wake)."""
+    task = getattr(server, "_task", None)
+    done_fn = getattr(task, "done", None)
+    if callable(done_fn):
+        try:
+            return bool(done_fn())
+        except Exception:
+            return False
+    return False
+
+
+def _server_needs_enable_recovery(name: str, server: Any) -> bool:
+    """Whether an already-cached server needs teardown + fresh discovery on an explicit ``enable``.
+
+    Covers parked/disconnected servers (``session is None``), exited background tasks, servers
+    still flagged ``_was_parked`` with no registered tools, and servers that advertise tools yet
+    currently have zero callable tools in the registry.
+    """
+    if getattr(server, "session", None) is None or _server_is_wedged(server):
+        return True
+    registered = getattr(server, "_registered_tool_names", None)
+    if getattr(server, "_was_parked", False) and not registered:
+        return True
+    advertises_fn = getattr(server, "_advertises_tools", None)
+    advertises = True
+    if callable(advertises_fn):
+        try:
+            advertises = bool(advertises_fn())
+        except Exception:
+            advertises = True
+    if advertises and not registered:
+        try:
+            from tools.registry import registry
+            if not registry.get_tool_names_for_toolset(f"mcp-{name}"):
+                return True
+        except Exception:
+            return True
+    return False
+
+
+def recover_enabled_mcp_server(name: str, *, scope: Any = None) -> bool:
+    """Make an explicit ``enable`` idempotent for a server already cached in an unhealthy state.
+
+    Clears any stale connect cooldown/errors for ``name``; if a cached server in ``_core._servers``
+    is parked, wedged, disconnected, or has lost its tool bindings, tears it down and invalidates
+    the tool availability cache so subsequent registration/discovery builds a fresh transport and
+    session without requiring a manual ``disable`` + ``enable`` cycle.
+    """
+    from tools.mcp_tool_agent import reprobe_tool_availability
+
+    if scope is None:
+        scope = _core._mcp_registry_scope()
+    with _core._lock:
+        key = _resolve_server_key(name, scope, current=False)
+        for store in (
+            _core._server_connect_errors,
+            _core._server_connect_failures,
+            _core._server_connect_retry_after,
+        ):
+            store.pop(key, None)
+            store.pop(name, None)
+        server = _core._servers.get(key)
+        connecting = key in _core._server_connecting
+    if server is None or connecting:
+        return False
+    if not _server_needs_enable_recovery(name, server):
+        return False
+    logger.info(
+        "MCP server '%s': explicit enable tearing down unhealthy/tool-less cached session for clean reconnect",
+        name,
+    )
+    _lifecycle.shutdown_mcp_servers(scope=scope, names={name})
+    with suppress(Exception):
+        reprobe_tool_availability()
+    return True
+
+
 def reconcile_mcp_servers_with_config() -> Dict[str, List[str]]:
     """Bring the live server set in step with ``mcp_servers`` as it is on disk NOW: tear down
     servers that were removed from config or set ``enabled: false`` (a parked server keeps
@@ -620,6 +698,11 @@ def reconcile_mcp_servers_with_config() -> Dict[str, List[str]]:
     with _core._lock:
         owned = [key for key, owner in _core._server_scope_keys.items() if owner == scope]
         live = {_key_name(key) for key in owned if key in _core._servers}
+        wedged = sorted(
+            _key_name(key) for key in owned
+            if key in _core._servers and _key_name(key) in wanted
+            and _server_is_wedged(_core._servers[key])
+        )
         connecting = {_key_name(key) for key in owned if key in _core._server_connecting}
         lazy = {key for key in _core._lazy_server_configs
                 if _key_scope(key) == scope and _key_name(key) not in wanted}
@@ -627,6 +710,9 @@ def reconcile_mcp_servers_with_config() -> Dict[str, List[str]]:
     if stale:
         logger.info("MCP server(s) %s no longer in config (or disabled); disconnecting", ", ".join(stale))
         _lifecycle.shutdown_mcp_servers(scope=scope, names=set(stale))
+    if wedged:
+        logger.info("MCP server(s) %s background task exited; tearing down for clean reconnect", ", ".join(wedged))
+        _lifecycle.shutdown_mcp_servers(scope=scope, names=set(wedged))
     for key in lazy:
         _forget_lazy_server(key)
     with _core._lock:
@@ -637,6 +723,15 @@ def reconcile_mcp_servers_with_config() -> Dict[str, List[str]]:
         known = {name for name in wanted
                  if (key := _resolve_server_key(name, scope, current=False)) in _core._servers
                  or key in _core._server_connecting or key in _core._lazy_server_configs}
+        parked_to_wake = [
+            _core._servers[key] for name in wanted & known
+            if (key := _resolve_server_key(name, scope, current=False)) in _core._servers
+            and getattr(_core._servers[key], "_was_parked", False)
+            and getattr(_core._servers[key], "session", None) is None
+            and not _connect_cooldown_active(name)
+        ]
+    for srv in parked_to_wake:
+        _loop._signal_reconnect(srv)
     # A configured server that is not live is retried here — this is the only reviver for one whose
     # FIRST connect failed (#112445) — but only once its connect cooldown lapsed: ``discover_mcp_tools``
     # would skip it anyway, and entering it takes the cross-process discovery lock (up to 120 s of

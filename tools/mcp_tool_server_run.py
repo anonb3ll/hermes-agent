@@ -237,6 +237,7 @@ class MCPServerRunMixin:
                 revival_reason,
                 outcome,
             )
+            self._last_park_wake = outcome
             return False
 
     def _still_configured_enabled(self) -> bool:
@@ -404,11 +405,15 @@ class MCPServerRunMixin:
         return True
 
     async def _park_and_rearm(self, revival_reason: str, budget: "_RetryBudget") -> bool:
-        """Park; on revival leave ONE probe per wake so a still-dead server re-parks instead of
-        burning 5 rapid retries. False on shutdown."""
+        """Park; on an unattended self-probe leave ONE probe per wake so a still-dead server
+        re-parks instead of burning 5 rapid retries, while an explicit reconnect request gets a
+        fresh retry budget. False on shutdown."""
         if await self._park(revival_reason):
             return False
-        self._reconnect_retries, budget.backoff = _core._MAX_RECONNECT_RETRIES, 1.0
+        if getattr(self, "_last_park_wake", None) == "reconnect":
+            self._reconnect_retries, budget.backoff = 0, 1.0
+        else:
+            self._reconnect_retries, budget.backoff = _core._MAX_RECONNECT_RETRIES, 1.0
         return True
 
     async def _park_initial_failure(self, exc: Exception, revival_reason: str, budget: "_RetryBudget") -> bool:

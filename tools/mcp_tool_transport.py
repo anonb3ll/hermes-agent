@@ -647,6 +647,12 @@ class MCPServerTransportMixin:
         if not owned and not self._ready.is_set():
             return
         self._registered_tool_names = _registration._register_server_tools(self.name, self, self._config)
+        if self._registered_tool_names:
+            try:
+                from tools.mcp_tool_agent import reprobe_tool_availability
+                reprobe_tool_availability()
+            except Exception:
+                pass
         with _core._lock:  # a retained initial-failure server that just published tools has recovered
             for key in owned:
                 if _core._servers.get(key) is self:
