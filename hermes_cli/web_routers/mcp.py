@@ -381,6 +381,13 @@ async def set_mcp_server_enabled(name: str, body: MCPEnabledToggle, profile: Opt
                 raise HTTPException(status_code=400, detail="Malformed server config")
             servers[name]["enabled"] = bool(body.enabled)
             save_config(cfg)
+            if body.enabled:
+                try:
+                    from tools.mcp_tool_discovery import discover_mcp_tools, recover_enabled_mcp_server
+                    if recover_enabled_mcp_server(name):
+                        discover_mcp_tools()
+                except Exception:
+                    pass
         return {"ok": True, "name": name, "enabled": bool(body.enabled)}
 
     return await asyncio.to_thread(_run)
